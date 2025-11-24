@@ -1,7 +1,7 @@
 {
-  "drinkType": "",
-  "size": "",
-  "milk": "",
+  "drinkType": "Latte",
+  "size": "Tall",
+  "milk": "Oat milk",
   "extras": [],
   "quantity": 1
 }

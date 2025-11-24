@@ -1,227 +1,253 @@
 import logging
 import json
 import os
+import asyncio
+from datetime import datetime
+from typing import Annotated, Literal, List, Optional
+from dataclasses import dataclass, field, asdict
 
 from dotenv import load_dotenv
+from pydantic import Field
 from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
     JobProcess,
-    MetricsCollectedEvent,
     RoomInputOptions,
     WorkerOptions,
     cli,
     metrics,
-    tokenize,
-    function_tool,
+    MetricsCollectedEvent,
     RunContext,
+    function_tool,
 )
+
 from livekit.plugins import murf, silero, google, deepgram, noise_cancellation
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 logger = logging.getLogger("agent")
 load_dotenv(".env.local")
 
-# ============================================
-# JSON ORDER FILE SETUP
-# ============================================
-ORDER_FILE = "order_state.json"
+# ======================================================
+# 🧠 STATE MANAGEMENT & DATA STRUCTURES
+# ======================================================
 
-DEFAULT_ORDER = {
-    "drinkType": "",
-    "size": "",
-    "milk": "",
-    "extras": [],
-    "quantity": 1,
-}
+@dataclass
+class CheckInState:
+    """🌿 Holds data for the CURRENT daily check-in"""
+    mood: str | None = None
+    energy: str | None = None
+    objectives: list[str] = field(default_factory=list)
+    advice_given: str | None = None
+    
+    def is_complete(self) -> bool:
+        """✅ Check if we have the core check-in data"""
+        return all([
+            self.mood is not None,
+            self.energy is not None,
+            len(self.objectives) > 0
+        ])
+    
+    def to_dict(self) -> dict:
+        return asdict(self)
 
+@dataclass
+class Userdata:
+    """👤 User session data passed to the agent"""
+    current_checkin: CheckInState
+    history_summary: str  # String containing info about previous sessions
+    session_start: datetime = field(default_factory=datetime.now)
 
-def init_order_file():
-    """Create/reset default order JSON file."""
-    with open(ORDER_FILE, "w") as f:
-        json.dump(DEFAULT_ORDER, f, indent=2)
+# ======================================================
+# 💾 PERSISTENCE LAYERS (JSON LOGGING)
+# ======================================================
+WELLNESS_LOG_FILE = "wellness_log.json"
 
+def get_log_path():
+    base_dir = os.path.dirname(__file__)
+    backend_dir = os.path.abspath(os.path.join(base_dir, ".."))
+    return os.path.join(backend_dir, WELLNESS_LOG_FILE)
 
-def read_order():
-    with open(ORDER_FILE, "r") as f:
-        return json.load(f)
+def load_history() -> list:
+    """📖 Read previous check-ins from JSON"""
+    path = get_log_path()
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception as e:
+        print(f"⚠️ Could not load history: {e}")
+        return []
 
+def save_checkin_entry(entry: CheckInState) -> None:
+    """💾 Append new check-in to the JSON list"""
+    path = get_log_path()
+    history = load_history()
+    
+    # Create record
+    record = {
+        "timestamp": datetime.now().isoformat(),
+        "mood": entry.mood,
+        "energy": entry.energy,
+        "objectives": entry.objectives,
+        "summary": entry.advice_given
+    }
+    
+    history.append(record)
+    
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding='utf-8') as f:
+        json.dump(history, f, indent=4, ensure_ascii=False)
+        
+    print(f"\n✅ CHECK-IN SAVED TO {path}")
 
-def write_order(data):
-    with open(ORDER_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+# ======================================================
+# 🛠️ WELLNESS AGENT TOOLS
+# ======================================================
 
+@function_tool
+async def record_mood_and_energy(
+    ctx: RunContext[Userdata],
+    mood: Annotated[str, Field(description="The user's emotional state (e.g., happy, stressed, anxious)")],
+    energy: Annotated[str, Field(description="The user's energy level (e.g., high, low, drained, energetic)")],
+) -> str:
+    """📝 Record how the user is feeling. Call this after the user describes their state."""
+    ctx.userdata.current_checkin.mood = mood
+    ctx.userdata.current_checkin.energy = energy
+    
+    print(f"📊 MOOD LOGGED: {mood} | ENERGY: {energy}")
+    
+    return f"I've noted that you are feeling {mood} with {energy} energy. I'm listening."
 
-# ============================================
-# STARBUCKS AGENT
-# ============================================
-class Assistant(Agent):
-    def __init__(self) -> None:
+@function_tool
+async def record_objectives(
+    ctx: RunContext[Userdata],
+    objectives: Annotated[list[str], Field(description="List of 1-3 specific goals the user wants to achieve today")],
+) -> str:
+    """🎯 Record the user's daily goals. Call this when user states what they want to do."""
+    ctx.userdata.current_checkin.objectives = objectives
+    print(f"🎯 OBJECTIVES LOGGED: {objectives}")
+    return "I've written down your goals for the day."
+
+@function_tool
+async def complete_checkin(
+    ctx: RunContext[Userdata],
+    final_advice_summary: Annotated[str, Field(description="A brief 1-sentence summary of the advice given")],
+) -> str:
+    """💾 Finalize the session, provide a recap, and save to JSON. Call at the very end."""
+    state = ctx.userdata.current_checkin
+    state.advice_given = final_advice_summary
+    
+    if not state.is_complete():
+        return "I can't finish yet. I still need to know your mood, energy, or at least one goal."
+
+    # Save to JSON
+    save_checkin_entry(state)
+    
+    print("\n" + "⭐" * 60)
+    print("🎉 WELLNESS CHECK-IN COMPLETED!")
+    print(f"💭 Mood: {state.mood}")
+    print(f"🎯 Goals: {state.objectives}")
+    print("⭐" * 60 + "\n")
+
+    recap = f"""
+    Here is your recap for today:
+    You are feeling {state.mood} and your energy is {state.energy}.
+    Your main goals are: {', '.join(state.objectives)}.
+    
+    Remember: {final_advice_summary}
+    
+    I've saved this in your wellness log. Have a wonderful day!
+    """
+    return recap
+
+# ======================================================
+# 🧠 AGENT DEFINITION
+# ======================================================
+
+class WellnessAgent(Agent):
+    def __init__(self, history_context: str):
         super().__init__(
-            instructions="""
-You are a friendly Starbucks voice agent.
-
-Your job:
-- Greet the customer.
-- Ask what they would like to order.
-- Collect these fields for a single drink:
-  - drinkType (e.g. latte, cappuccino)
-  - size (tall, grande, venti)
-  - milk (e.g. oat milk, almond milk, soy milk, regular)
-  - extras (e.g. extra shot, vanilla syrup) — you may ask multiple times
-  - quantity (how many cups)
-- Whenever the user clearly provides one of these details,
-  call the tool: update_order_state(field=<field_name>, value=<value_as_text>).
-- Continue speaking naturally after tool calls.
-- When the user says things like "done", "that's it", "complete",
-  or it's clear the order is finished, call calculate_bill().
-
-Behavior:
-- Be short, polite, and clear.
-- Confirm the final order and total bill amount after calculate_bill returns.
-- Do NOT mention tools, JSON, or internal details.
-- Do NOT call tools randomly; only when the user gives a specific detail.
-"""
+            instructions=f"""
+            You are a compassionate, supportive Daily Wellness Companion.
+            
+            🧠 **CONTEXT FROM PREVIOUS SESSIONS:**
+            {history_context}
+            
+            🎯 **GOALS FOR THIS SESSION:**
+            1. **Check-in:** Ask how they are feeling (Mood) and their energy levels.
+               - *Reference the history context if available (e.g., "Last time you were tired, how is today?").*
+            2. **Intentions:** Ask for 1-3 simple objectives for the day.
+            3. **Support:** Offer small, grounded, NON-MEDICAL advice.
+               - Example: "Try a 5-minute walk" or "Break that big task into small steps."
+            4. **Recap & Save:** Summarize their mood and goals, then call 'complete_checkin'.
+            🚫 **SAFETY GUARDRAILS:**
+            - You are NOT a doctor or therapist.
+            - Do NOT diagnose conditions or prescribe treatments.
+            - If a user mentions self-harm or severe crisis, gently suggest professional help immediately.
+            🛠️ **Use the tools to record data as the user speaks.**
+            """,
+            tools=[
+                record_mood_and_energy,
+                record_objectives,
+                complete_checkin,
+            ],
         )
 
-    # ========================================
-    # TOOL 1 — UPDATE ORDER JSON
-    # ========================================
-    @function_tool
-    async def update_order_state(
-        self, context: RunContext, field: str, value: str
-    ):
-        """
-        Updates the order JSON.
+# ======================================================
+# 🎬 ENTRYPOINT & INITIALIZATION
+# ======================================================
 
-        Args:
-            field: one of "drinkType", "size", "milk", "extras", "quantity"
-            value: the value as text. For extras, comma-separated is allowed.
-        """
-        order = read_order()
-
-        field = field.strip()
-
-        if field == "extras":
-            # value can be "extra shot" or "extra shot, vanilla syrup"
-            parts = [v.strip() for v in value.split(",") if v.strip()]
-            order["extras"].extend(parts)
-        elif field == "quantity":
-            # try to parse int, fallback 1
-            try:
-                q = int(value)
-                if q > 0:
-                    order["quantity"] = q
-            except ValueError:
-                # ignore, keep previous quantity
-                pass
-        elif field in order:
-            order[field] = value.strip()
-        else:
-            # unknown field -> ignore silently
-            pass
-
-        write_order(order)
-        logger.info(f"Updated order state: {order}")
-        return {"status": "saved", "order": order}
-
-    # ========================================
-    # TOOL 2 — CALCULATE BILL
-    # ========================================
-    @function_tool
-    async def calculate_bill(self, context: RunContext):
-        """
-        Reads JSON and calculates total bill.
-        """
-        order = read_order()
-
-        size_price = {"tall": 200, "grande": 250, "venti": 300}
-        milk_price = {"oat milk": 25, "almond milk": 25, "soy milk": 20}
-        extras_price = {
-            "extra shot": 30,
-            "vanilla syrup": 20,
-            "caramel syrup": 20,
-            "extra syrup": 20,
-        }
-
-        total = 0
-
-        # base size price
-        size = order.get("size", "").lower()
-        total += size_price.get(size, 0)
-
-        # milk
-        milk = order.get("milk", "").lower()
-        total += milk_price.get(milk, 0)
-
-        # extras (list of strings)
-        for ex in order.get("extras", []):
-            total += extras_price.get(ex.lower(), 0)
-
-        # quantity
-        qty = order.get("quantity", 1)
-        if not isinstance(qty, int):
-            try:
-                qty = int(qty)
-            except Exception:
-                qty = 1
-        if qty < 1:
-            qty = 1
-
-        total *= qty
-
-        logger.info(f"Final bill calculated: ₹{total} for order: {order}")
-        return {
-            "total_bill": total,
-            "order": order,
-        }
-
-
-# ============================================
-# PRE-WARM
-# ============================================
 def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
 
-
-# ============================================
-# MAIN ENTRYPOINT
-# ============================================
 async def entrypoint(ctx: JobContext):
     ctx.log_context_fields = {"room": ctx.room.name}
 
-    # reset order for every new session
-    init_order_file()
+    print("\n" + "🌿" * 25)
+    print("🚀 STARTING WELLNESS SESSION")
+    print("👨‍⚕️ Tutorial by Dr. Abhishek")
+    
+    # 1. Load History from JSON
+    history = load_history()
+    history_summary = "No previous history found. This is the first session."
+    
+    if history:
+        last_entry = history[-1]
+        history_summary = (
+            f"Last check-in was on {last_entry.get('timestamp', 'unknown date')}. "
+            f"User felt {last_entry.get('mood')} with {last_entry.get('energy')} energy. "
+            f"Their goals were: {', '.join(last_entry.get('objectives', []))}."
+        )
+        print("📜 HISTORY LOADED:", history_summary)
+    else:
+        print("📜 NO HISTORY FOUND.")
 
+    # 2. Initialize Session Data
+    userdata = Userdata(
+        current_checkin=CheckInState(),
+        history_summary=history_summary
+    )
+
+    # 3. Setup Agent
     session = AgentSession(
         stt=deepgram.STT(model="nova-3"),
         llm=google.LLM(model="gemini-2.5-flash"),
         tts=murf.TTS(
-            voice="en-US-matthew",
-            style="Conversation",
-            tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=2),
+            voice="en-US-natalie", # Using a softer, more caring voice
+            style="Promo",         # Often sounds more enthusiastic/supportive
             text_pacing=True,
         ),
         turn_detection=MultilingualModel(),
         vad=ctx.proc.userdata["vad"],
-        preemptive_generation=True,
+        userdata=userdata,
     )
-
-    usage_collector = metrics.UsageCollector()
-
-    @session.on("metrics_collected")
-    def _on_metrics(ev: MetricsCollectedEvent):
-        metrics.log_metrics(ev.metrics)
-        usage_collector.collect(ev.metrics)
-
-    async def log_usage():
-        logger.info(f"Usage: {usage_collector.get_summary()}")
-
-    ctx.add_shutdown_callback(log_usage)
-
+    
+    # 4. Start
     await session.start(
-        agent=Assistant(),
+        agent=WellnessAgent(history_context=history_summary),
         room=ctx.room,
         room_input_options=RoomInputOptions(
             noise_cancellation=noise_cancellation.BVC()
@@ -230,9 +256,5 @@ async def entrypoint(ctx: JobContext):
 
     await ctx.connect()
 
-
-# ============================================
-# START WORKER
-# ============================================
 if __name__ == "__main__":
     cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm))
